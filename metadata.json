@@ -1,0 +1,6 @@
+{
+  "name": "Beyond Limits",
+  "description": "A cinematic 3D night racing game with interactive garage, story mode, missions, procedural supercars, drift physics, and nitrous boost.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
