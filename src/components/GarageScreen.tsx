@@ -8,8 +8,10 @@ import {
   Check,
   RotateCw,
   Play,
+  Loader2,
+  AlertCircle,
 } from 'lucide-react';
-import { CarClass, SaveData } from '../types/game';
+import { CarClass, ModelLoadState, SaveData } from '../types/game';
 import { CAR_CATALOG, PAINT_SWATCHES, getCarById } from '../data/cars';
 import { ShowroomEngine } from '../three/GarageEngine';
 import { racingAudio } from '../utils/audio';
@@ -40,12 +42,15 @@ export function GarageScreen({
   const [dockOpen, setDockOpen] = useState(true);
   const [autoRotate, setAutoRotate] = useState(true);
   const [feedback, setFeedback] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+  const [modelState, setModelState] = useState<ModelLoadState>({ status: 'idle', progress: 100 });
 
   const viewedCar = getCarById(viewedCarId);
-  const isOwned = save.ownedCarIds.includes(viewedCar.id);
+  const isOwned = viewedCar.price === 0 || save.ownedCarIds.includes(viewedCar.id);
   const isSelected = save.selectedCarId === viewedCar.id;
-  const activeColor = save.carColors[viewedCar.id] || viewedCar.defaultColor;
+  const customColor = save.carColors[viewedCar.id];
+  const activeColor = customColor || viewedCar.defaultColor;
   const canAfford = save.coins >= viewedCar.price;
+  const lastSwappedCarIdRef = useRef<string>(save.selectedCarId);
 
   const filteredCars =
     filterClass === 'All'
@@ -56,14 +61,18 @@ export function GarageScreen({
   useEffect(() => {
     const el = mountRef.current;
     if (!el) return;
+    const initCar = getCarById(save.selectedCarId);
     const engine = new ShowroomEngine({
       container: el,
-      initialCar: getCarById(save.selectedCarId),
-      color: save.carColors[save.selectedCarId] || getCarById(save.selectedCarId).defaultColor,
+      initialCar: initCar,
+      color: initCar.modelUrl
+        ? save.carColors[save.selectedCarId]
+        : save.carColors[save.selectedCarId] || initCar.defaultColor,
       autoRotate: true,
       interactive: true,
       cameraPosition: [5.4, 2.0, 5.2],
       targetOffset: [0, 0.42, 0],
+      onModelLoadState: (state) => setModelState(state),
     });
     engineRef.current = engine;
     return () => {
@@ -73,10 +82,15 @@ export function GarageScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Swap car model when selection changes
+  // Swap car model only when the viewed car changes (paint changes update directly without reloading GLB)
   useEffect(() => {
-    engineRef.current?.setCar(viewedCar, activeColor);
-  }, [viewedCar, activeColor]);
+    if (lastSwappedCarIdRef.current === viewedCar.id) return;
+    lastSwappedCarIdRef.current = viewedCar.id;
+    engineRef.current?.setCar(
+      viewedCar,
+      viewedCar.modelUrl ? customColor : customColor || viewedCar.defaultColor
+    );
+  }, [viewedCar, customColor]);
 
   useEffect(() => {
     engineRef.current?.setAutoRotate(autoRotate);
@@ -192,6 +206,63 @@ export function GarageScreen({
         Drag to rotate · Scroll to zoom
       </div>
 
+      {/* Real-time 3D GLB Loading Indicator */}
+      {modelState.status === 'loading' && modelState.carId === viewedCar.id && (
+        <div className="fixed left-1/2 top-[38%] -translate-x-1/2 -translate-y-1/2 z-20 w-[min(340px,86vw)] bg-[#0b101b]/95 border border-sky-400/35 rounded-lg p-5 shadow-2xl pointer-events-none">
+          <div className="flex items-center gap-3">
+            <Loader2 className="w-5 h-5 text-[#38bdf8] animate-spin shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="font-display font-bold text-sm uppercase tracking-wider text-white truncate">
+                {viewedCar.name}
+              </div>
+              <div className="text-xs text-slate-300 mt-0.5">
+                Loading 3D GLB model...
+              </div>
+            </div>
+            <span className="font-mono-num font-bold text-sm text-[#38bdf8] tabular-nums">
+              {modelState.progress}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full bg-white/10 rounded-full overflow-hidden mt-3.5">
+            <div
+              className="h-full bg-gradient-to-r from-[#ff6b1a] via-[#f59e0b] to-[#38bdf8] transition-[width] duration-200"
+              style={{ width: `${Math.max(4, modelState.progress)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Graceful GLB Loading Error State (no substitute placeholder) */}
+      {modelState.status === 'error' && modelState.carId === viewedCar.id && (
+        <div className="fixed left-1/2 top-[38%] -translate-x-1/2 -translate-y-1/2 z-20 w-[min(460px,92vw)] bg-[#0f1320]/96 border border-red-400/45 rounded-lg p-5 shadow-2xl">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1">
+              <h2 className="font-display font-bold text-sm uppercase tracking-wider text-white">
+                Original GLB Model Failed to Load
+              </h2>
+              <p className="text-xs text-slate-300 leading-relaxed mt-1 break-words">
+                {modelState.message || 'Could not load the remote GLB file.'}
+              </p>
+              <p className="text-[11px] text-slate-400 mt-1.5">
+                Full error details have been logged to the developer console.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 mt-4">
+            <button
+              onClick={() => {
+                racingAudio.playUiClick();
+                engineRef.current?.retryCurrentCar();
+              }}
+              className="px-4 py-2 bg-[#ff6b1a] hover:bg-[#ff7f3b] text-white text-xs font-display font-bold uppercase tracking-wider rounded-md cursor-pointer transition-colors"
+            >
+              Retry Download
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Collapsible Unified Bottom Control Dock (Zero Viewport Occlusion) */}
       <div
         className={`fixed left-1/2 -translate-x-1/2 bottom-4 z-20 w-[min(960px,95vw)] transition-transform duration-300 ${
@@ -305,6 +376,9 @@ export function GarageScreen({
                   <div className="flex items-center justify-between gap-2 w-full">
                     <span className="text-[10px] uppercase tracking-wider text-slate-400">
                       {car.carClass}
+                      {car.modelBadge ? (
+                        <span className="ml-1.5 text-[#38bdf8]">{car.modelBadge}</span>
+                      ) : null}
                     </span>
                     <span
                       className="w-2.5 h-2.5 rounded-full border border-white/30"
@@ -331,20 +405,28 @@ export function GarageScreen({
           {/* Paint Swatches Row */}
           <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
             <div className="flex items-center gap-2 overflow-x-auto">
-              <span className="text-[11px] text-slate-400 mr-1 whitespace-nowrap">Paint</span>
-              {PAINT_SWATCHES.map((sw) => (
-                <button
-                  key={sw.hex}
-                  onClick={() => handleColorPick(sw.hex)}
-                  title={sw.name}
-                  className={`w-5 h-5 rounded-full cursor-pointer border-2 transition-transform hover:scale-110 shrink-0 ${
-                    activeColor.toLowerCase() === sw.hex.toLowerCase()
-                      ? 'border-white scale-110'
-                      : 'border-white/20'
-                  }`}
-                  style={{ backgroundColor: sw.hex }}
-                />
-              ))}
+              {viewedCar.modelUrl ? (
+                <span className="text-[11px] text-sky-300 whitespace-nowrap">
+                  Original GLB materials &amp; textures preserved
+                </span>
+              ) : (
+                <>
+                  <span className="text-[11px] text-slate-400 mr-1 whitespace-nowrap">Paint</span>
+                  {PAINT_SWATCHES.map((sw) => (
+                    <button
+                      key={sw.hex}
+                      onClick={() => handleColorPick(sw.hex)}
+                      title={sw.name}
+                      className={`w-5 h-5 rounded-full cursor-pointer border-2 transition-transform hover:scale-110 shrink-0 ${
+                        activeColor.toLowerCase() === sw.hex.toLowerCase()
+                          ? 'border-white scale-110'
+                          : 'border-white/20'
+                      }`}
+                      style={{ backgroundColor: sw.hex }}
+                    />
+                  ))}
+                </>
+              )}
             </div>
             <span className="text-[11px] text-slate-400 truncate hidden md:inline">
               {viewedCar.description}

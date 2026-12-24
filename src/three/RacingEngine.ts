@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { CarSpec, GameSettings, RaceTelemetry, TrackSpec } from '../types/game';
+import { CarSpec, GameSettings, ModelLoadState, RaceTelemetry, TrackSpec } from '../types/game';
 import { buildProceduralCar, ProceduralCarRig } from './proceduralCar';
+import { buildCachedGlbCarRig, loadGlbCarRig } from './glbCarLoader';
 import { buildTrack, BuiltTrack } from './trackBuilder';
 import { createParticleTexture, detectSoftwareGl } from './proceduralTextures';
 import { racingAudio } from '../utils/audio';
@@ -114,6 +115,8 @@ export class RacingEngine {
   private frameId = 0;
   private disposed = false;
   private paused = false;
+  private awaitingGlb = false;
+  private maxAniso = 4;
   private lastFrameTime = 0;
   private countdownTimer = 3.2; // 3..2..1..GO
   private lastBeepInt = 4;
@@ -134,6 +137,8 @@ export class RacingEngine {
 
   private onTelemetry: (t: RaceTelemetry) => void;
   private onFinish: (summary: RaceFinishSummary) => void;
+  private onModelLoadState?: (state: ModelLoadState) => void;
+  private playerHeadlight: THREE.PointLight;
   private resizeHandler: () => void;
   private keyDownHandler: (e: KeyboardEvent) => void;
   private keyUpHandler: (e: KeyboardEvent) => void;
@@ -150,6 +155,7 @@ export class RacingEngine {
     settings: GameSettings;
     onTelemetry: (t: RaceTelemetry) => void;
     onFinish: (summary: RaceFinishSummary) => void;
+    onModelLoadState?: (state: ModelLoadState) => void;
   }) {
     this.container = options.container;
     this.trackSpec = options.trackSpec;
@@ -157,6 +163,7 @@ export class RacingEngine {
     this.settings = options.settings;
     this.onTelemetry = options.onTelemetry;
     this.onFinish = options.onFinish;
+    this.onModelLoadState = options.onModelLoadState;
 
     this.isSoftwareGl = detectSoftwareGl();
     const highQuality = options.settings.graphicsQuality === 'High' && !this.isSoftwareGl;
@@ -219,12 +226,20 @@ export class RacingEngine {
     this.scene.add(rimLight);
 
     // Track
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.track = buildTrack(options.trackSpec, maxAniso, options.settings.graphicsQuality !== 'Low');
+    this.maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.track = buildTrack(options.trackSpec, this.maxAniso, options.settings.graphicsQuality !== 'Low');
     this.scene.add(this.track.group);
 
-    // Player Car at grid slot 4 (back row left/right stagger so player overtakes rivals!)
-    this.playerRig = buildProceduralCar(options.carSpec, options.carColor);
+    // Player Car at grid slot 4
+    // For GLB vehicles, NEVER substitute a block/procedural car — wait cleanly for the verified original GLB.
+    const cachedPlayerRig = options.carSpec.modelUrl
+      ? buildCachedGlbCarRig(options.carSpec)
+      : null;
+
+    this.playerRig = options.carSpec.modelUrl
+      ? cachedPlayerRig ?? this.createEmptyAnchorRig()
+      : buildProceduralCar(options.carSpec, options.carColor || options.carSpec.defaultColor);
+
     const startSample = this.track.samples[0];
     this.heading = Math.atan2(-startSample.tangent.x, -startSample.tangent.z);
     // Start slightly behind start line
@@ -235,9 +250,20 @@ export class RacingEngine {
     this.scene.add(this.playerRig.group);
 
     // Dynamic twin headlight beams (cheap PointLight ahead of player)
-    const hlPoint = new THREE.PointLight(0xe0f2fe, 14, 34, 1.6);
-    hlPoint.position.set(0, 1.2, -5.2);
-    this.playerRig.group.add(hlPoint);
+    this.playerHeadlight = new THREE.PointLight(0xe0f2fe, 14, 34, 1.6);
+    this.playerHeadlight.position.set(0, 1.2, -5.2);
+    this.playerRig.group.add(this.playerHeadlight);
+
+    if (options.carSpec.modelUrl && !cachedPlayerRig) {
+      this.awaitingGlb = true;
+      this.fetchAndMountPlayerGlb();
+    } else if (cachedPlayerRig) {
+      this.onModelLoadState?.({
+        status: 'loaded',
+        progress: 100,
+        carId: options.carSpec.id,
+      });
+    }
 
     const nearestStart = this.track.nearestSample(this.px, this.pz, 0);
     this.sampleIndex = nearestStart.index;
@@ -364,6 +390,89 @@ export class RacingEngine {
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+  }
+
+  private createEmptyAnchorRig(): ProceduralCarRig {
+    return {
+      group: new THREE.Group(),
+      bodyPaintMat: null,
+      wheelGroups: [],
+      frontSteeringPivots: [],
+      nitroFlames: [],
+      brakeGlowMats: [],
+      taillightMat: null,
+      isGlb: true,
+      dispose: () => {},
+    };
+  }
+
+  private fetchAndMountPlayerGlb(): void {
+    const spec = this.carSpec;
+    if (!spec.modelUrl) return;
+    this.awaitingGlb = true;
+    this.onModelLoadState?.({
+      status: 'loading',
+      progress: 4,
+      message: `Loading original ${spec.name} GLB...`,
+      carId: spec.id,
+    });
+
+    loadGlbCarRig(spec, {
+      maxAnisotropy: this.maxAniso,
+      onProgress: (pct) => {
+        if (this.disposed) return;
+        this.onModelLoadState?.({
+          status: 'loading',
+          progress: pct,
+          message: `Loading original ${spec.name} GLB...`,
+          carId: spec.id,
+        });
+      },
+    })
+      .then((glbRig) => {
+        if (this.disposed) {
+          glbRig.dispose();
+          return;
+        }
+        const oldRig = this.playerRig;
+        glbRig.group.position.copy(oldRig.group.position);
+        glbRig.group.rotation.copy(oldRig.group.rotation);
+        oldRig.group.remove(this.playerHeadlight);
+        glbRig.group.add(this.playerHeadlight);
+        this.scene.remove(oldRig.group);
+        this.scene.add(glbRig.group);
+        oldRig.dispose();
+        this.playerRig = glbRig;
+        this.awaitingGlb = false;
+        this.lastFrameTime = performance.now();
+        this.onModelLoadState?.({
+          status: 'loaded',
+          progress: 100,
+          carId: spec.id,
+        });
+      })
+      .catch((err) => {
+        if (this.disposed) return;
+        console.error('[Beyond Limits Race] Failed to load original GLB model:', {
+          carId: spec.id,
+          url: spec.modelUrl,
+          error: err,
+        });
+        this.awaitingGlb = true;
+        this.onModelLoadState?.({
+          status: 'error',
+          progress: 0,
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Failed to download the original GLB file.',
+          carId: spec.id,
+        });
+      });
+  }
+
+  public retryPlayerModel(): void {
+    this.fetchAndMountPlayerGlb();
   }
 
   public setPaused(p: boolean): void {
@@ -742,7 +851,9 @@ export class RacingEngine {
     this.playerRig.frontSteeringPivots.forEach((piv) => {
       piv.rotation.y = this.steerAngle;
     });
-    this.playerRig.taillightMat.emissiveIntensity = brake > 0 ? 5.8 : 2.6;
+    if (this.playerRig.taillightMat) {
+      this.playerRig.taillightMat.emissiveIntensity = brake > 0 ? 5.8 : 2.6;
+    }
     this.playerRig.brakeGlowMats.forEach((m) => {
       m.emissiveIntensity = brake > 0 && forwardSpeed > 15 ? 2.8 : Math.max(0, m.emissiveIntensity - dt * 2.5);
     });
@@ -1022,7 +1133,7 @@ export class RacingEngine {
     const dt = Math.min(0.05, Math.max(0.004, (now - this.lastFrameTime) / 1000));
     this.lastFrameTime = now;
 
-    if (!this.paused) {
+    if (!this.paused && !this.awaitingGlb) {
       this.stepPhysics(dt);
       this.updateParticles(dt);
       this.updateCamera(dt);

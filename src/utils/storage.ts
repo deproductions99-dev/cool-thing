@@ -13,12 +13,13 @@ export const DEFAULT_SETTINGS: GameSettings = {
 };
 
 export function createInitialSave(): SaveData {
+  const freeCarIds = CAR_CATALOG.filter((c) => c.price === 0).map((c) => c.id);
   return {
     driverName: 'Driver 01',
     coins: 2200, // Enough to test garage purchasing right away (Strada Coupe S is 1,200)
     totalCoinsEarned: 2200,
     xp: 0,
-    ownedCarIds: [CAR_CATALOG[0].id],
+    ownedCarIds: freeCarIds,
     selectedCarId: CAR_CATALOG[0].id,
     carColors: {},
     completedStoryIds: [],
@@ -47,11 +48,17 @@ function sanitizeSave(raw: unknown): SaveData {
   const owned = Array.isArray(obj.ownedCarIds)
     ? Array.from(new Set(obj.ownedCarIds.filter((id): id is string => typeof id === 'string' && validCarIds.has(id))))
     : base.ownedCarIds;
-  if (!owned.includes(CAR_CATALOG[0].id)) owned.unshift(CAR_CATALOG[0].id);
+  CAR_CATALOG.filter((c) => c.price === 0).forEach((freeCar) => {
+    if (!owned.includes(freeCar.id)) owned.push(freeCar.id);
+  });
 
+  const migratedSelectedId =
+    obj.selectedCarId === 'lamborghini_centenario_lp770'
+      ? 'lamborghini_aventador_svj_sdc'
+      : obj.selectedCarId;
   const selected =
-    typeof obj.selectedCarId === 'string' && owned.includes(obj.selectedCarId)
-      ? obj.selectedCarId
+    typeof migratedSelectedId === 'string' && owned.includes(migratedSelectedId)
+      ? migratedSelectedId
       : owned[0];
 
   const coins =

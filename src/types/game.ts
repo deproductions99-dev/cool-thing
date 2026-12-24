@@ -44,6 +44,19 @@ export interface CarSpec {
   driftFactor: number; // lateral grip reduction while drifting
   nitroCapacity: number; // seconds of boost
   description: string;
+  modelUrl?: string;
+  modelRotationY?: number;
+  modelTargetLength?: number;
+  modelBadge?: string;
+}
+
+export type ModelLoadStatus = 'idle' | 'loading' | 'loaded' | 'error';
+
+export interface ModelLoadState {
+  status: ModelLoadStatus;
+  progress: number;
+  message?: string;
+  carId?: string;
 }
 
 export interface TrackSpec {

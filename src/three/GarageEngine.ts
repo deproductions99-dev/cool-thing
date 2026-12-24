@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
-import { CarSpec } from '../types/game';
+import { CarSpec, ModelLoadState } from '../types/game';
 import { buildProceduralCar, ProceduralCarRig } from './proceduralCar';
+import { buildCachedGlbCarRig, loadGlbCarRig } from './glbCarLoader';
 import { createGarageFloorTexture, detectSoftwareGl } from './proceduralTextures';
 
 export class ShowroomEngine {
@@ -22,6 +23,11 @@ export class ShowroomEngine {
   private pmremTex: THREE.Texture | null = null;
   private floorTex: THREE.CanvasTexture;
   private resizeHandler: () => void;
+  private onModelLoadState?: (state: ModelLoadState) => void;
+  private loadToken = 0;
+  private currentSpec: CarSpec;
+  private currentColor?: string;
+  private maxAnisotropy = 4;
 
   constructor(options: {
     container: HTMLElement;
@@ -31,8 +37,12 @@ export class ShowroomEngine {
     cameraPosition?: [number, number, number];
     interactive?: boolean;
     targetOffset?: [number, number, number];
+    onModelLoadState?: (state: ModelLoadState) => void;
   }) {
     this.container = options.container;
+    this.currentSpec = options.initialCar;
+    this.currentColor = options.color;
+    this.onModelLoadState = options.onModelLoadState;
     this.autoRotate = options.autoRotate ?? true;
     this.isSoftwareGl = detectSoftwareGl();
 
@@ -114,7 +124,8 @@ export class ShowroomEngine {
     }
 
     // Wet dark showroom floor + illuminated turntable ring
-    this.floorTex = createGarageFloorTexture(this.renderer.capabilities.getMaxAnisotropy());
+    this.maxAnisotropy = this.renderer.capabilities.getMaxAnisotropy();
+    this.floorTex = createGarageFloorTexture(this.maxAnisotropy);
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(80, 80),
       new THREE.MeshStandardMaterial({
@@ -175,18 +186,101 @@ export class ShowroomEngine {
     this.scheduleNextTick();
   }
 
-  public setCar(spec: CarSpec, color?: string): void {
+  private clearCarRig(): void {
     if (this.carRig) {
       this.turntable.remove(this.carRig.group);
       this.carRig.dispose();
+      this.carRig = null;
     }
-    this.carRig = buildProceduralCar(spec, color);
+  }
+
+  private mountRig(rig: ProceduralCarRig): void {
+    this.clearCarRig();
+    this.carRig = rig;
     this.carRig.group.position.set(0, 0.01, 0);
     this.turntable.add(this.carRig.group);
   }
 
+  public setCar(spec: CarSpec, customColor?: string): void {
+    this.currentSpec = spec;
+    this.currentColor = customColor;
+    const token = ++this.loadToken;
+
+    if (!spec.modelUrl) {
+      this.mountRig(buildProceduralCar(spec, customColor || spec.defaultColor));
+      this.onModelLoadState?.({ status: 'idle', progress: 100, carId: spec.id });
+      return;
+    }
+
+    // Use cached verified GLB immediately without showing a loading flash
+    const cachedRig = buildCachedGlbCarRig(spec);
+    if (cachedRig) {
+      this.mountRig(cachedRig);
+      this.onModelLoadState?.({ status: 'loaded', progress: 100, carId: spec.id });
+      return;
+    }
+
+    // Keep turntable empty (no block/substitute placeholder) while fetching the exact GLB file
+    this.clearCarRig();
+    this.onModelLoadState?.({
+      status: 'loading',
+      progress: 4,
+      message: `Loading original ${spec.name} GLB...`,
+      carId: spec.id,
+    });
+
+    loadGlbCarRig(spec, {
+      maxAnisotropy: this.maxAnisotropy,
+      onProgress: (pct) => {
+        if (this.disposed || token !== this.loadToken) return;
+        this.onModelLoadState?.({
+          status: 'loading',
+          progress: pct,
+          message: `Loading original ${spec.name} GLB...`,
+          carId: spec.id,
+        });
+      },
+    })
+      .then((rig) => {
+        if (this.disposed || token !== this.loadToken) {
+          rig.dispose();
+          return;
+        }
+        this.mountRig(rig);
+        const box = new THREE.Box3().setFromObject(rig.group);
+        const center = box.getCenter(new THREE.Vector3());
+        this.controls.target.set(0, Math.max(0.45, center.y * 0.9), 0);
+        this.controls.update();
+        this.onModelLoadState?.({ status: 'loaded', progress: 100, carId: spec.id });
+      })
+      .catch((err) => {
+        if (this.disposed || token !== this.loadToken) return;
+        console.error('[Beyond Limits Garage] Failed to load original GLB model:', {
+          carId: spec.id,
+          url: spec.modelUrl,
+          error: err,
+        });
+        const message =
+          err instanceof Error ? err.message : 'Unable to load the original GLB model.';
+        this.onModelLoadState?.({
+          status: 'error',
+          progress: 0,
+          message,
+          carId: spec.id,
+        });
+      });
+  }
+
+  public retryCurrentCar(): void {
+    this.setCar(this.currentSpec, this.currentColor);
+  }
+
   public setPaintColor(hex: string): void {
-    if (this.carRig) {
+    if (!this.carRig || this.carRig.isGlb) return;
+    this.currentColor = hex;
+    if (this.carRig.applyPaintColor) {
+      this.carRig.applyPaintColor(hex);
+    } else if (this.carRig.bodyPaintMat) {
       this.carRig.bodyPaintMat.color.set(hex);
     }
   }

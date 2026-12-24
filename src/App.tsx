@@ -127,10 +127,15 @@ export default function App() {
   }, []);
 
   const handleSetCarColor = useCallback((carId: string, hex: string) => {
-    setSave((prev) => ({
-      ...prev,
-      carColors: { ...prev.carColors, [carId]: hex },
-    }));
+    setSave((prev) => {
+      const nextColors = { ...prev.carColors };
+      if (!hex) {
+        delete nextColors[carId];
+      } else {
+        nextColors[carId] = hex;
+      }
+      return { ...prev, carColors: nextColors };
+    });
   }, []);
 
   const handleRaceFinished = useCallback(

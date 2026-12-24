@@ -4,12 +4,15 @@ import { createContactShadowTexture } from './proceduralTextures';
 
 export interface ProceduralCarRig {
   group: THREE.Group;
-  bodyPaintMat: THREE.MeshPhysicalMaterial;
+  bodyPaintMat: THREE.MeshPhysicalMaterial | null;
   wheelGroups: THREE.Group[]; // 4 wheels [FL, FR, RL, RR]
   frontSteeringPivots: THREE.Group[]; // [FL, FR]
   nitroFlames: THREE.Mesh[];
   brakeGlowMats: THREE.MeshStandardMaterial[];
-  taillightMat: THREE.MeshStandardMaterial;
+  taillightMat: THREE.MeshStandardMaterial | null;
+  isGlb?: boolean;
+  applyPaintColor?: (hex: string) => void;
+  resetPaint?: () => void;
   dispose: () => void;
 }
 
@@ -473,6 +476,7 @@ export function buildProceduralCar(spec: CarSpec, overrideColor?: string): Proce
   shadowPlane.position.y = 0.025;
   group.add(shadowPlane);
 
+  const factoryHex = spec.defaultColor;
   return {
     group,
     bodyPaintMat,
@@ -481,6 +485,13 @@ export function buildProceduralCar(spec: CarSpec, overrideColor?: string): Proce
     nitroFlames,
     brakeGlowMats,
     taillightMat,
+    isGlb: false,
+    applyPaintColor: (hex: string) => {
+      bodyPaintMat.color.set(hex);
+    },
+    resetPaint: () => {
+      bodyPaintMat.color.set(factoryHex);
+    },
     dispose: () => {
       disposables.forEach((d) => d.dispose());
     },
